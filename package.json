@@ -1,0 +1,27 @@
+{
+  "name": "paseo-antigravity-usage",
+  "version": "0.1.0",
+  "description": "Automatic, cached Antigravity CLI plan quota reporting for Paseo",
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.*.md",
+    "icon.svg",
+    "index.server.ts",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.21.1",
+    "@types/node": "^20.9.0",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4",
+    "zod": "^4.4.3"
+  }
+}

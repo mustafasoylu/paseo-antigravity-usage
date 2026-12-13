@@ -1,0 +1,8 @@
+{
+  "id": "antigravity-usage",
+  "name": "Antigravity usage",
+  "description": "Automatic, cached Antigravity CLI plan quota reporting for Paseo",
+  "requirements": {
+    "paseo": ">=0.21.1"
+  }
+}
