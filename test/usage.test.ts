@@ -582,7 +582,9 @@ describe("AntigravityUsageSource", () => {
     });
   });
 
-  it("force-kills a SIGTERM-ignoring subprocess and its descendant at timeout", async () => {
+  it.skipIf(process.platform === "win32")(
+    "force-kills a SIGTERM-ignoring subprocess and its descendant at timeout",
+    async () => {
     const runner = defaultExecRunner();
     const start = Date.now();
     const wrapperScript = [
