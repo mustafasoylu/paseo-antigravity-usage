@@ -16,8 +16,10 @@ import {
   errorText,
   extractPrefixArgs,
   findAgyBinary,
+  findExecutableOnPath,
   hasAntigravityHome,
   launchCacheKey,
+  readConfiguredAntigravityLaunch,
   resolveAntigravityHome,
   runAgyUsageJson,
   type CliEnvironment,
@@ -122,17 +124,23 @@ function isPrimaryGroup(groupName: string, index: number, totalGroups: number): 
   return index === 0;
 }
 
-export function parseAgyUsageOutput(rawStdout: string): UsageReport {
+export function parseAgyUsageOutput(rawStdout: string, rawStderr: string = ""): UsageReport {
   let json: unknown;
   try {
     json = JSON.parse(rawStdout);
   } catch {
-    throw new Error("Antigravity CLI returned non-JSON usage output.");
+    const diagnostics = [rawStderr.trim(), rawStdout.trim()].filter(Boolean).join("\n");
+    throw new Error(
+      diagnostics
+        ? `Antigravity CLI returned non-JSON usage output:\n${diagnostics}`
+        : "Antigravity CLI returned non-JSON usage output.",
+    );
   }
 
   const data = usageResponseSchema.parse(json);
   if (data.status !== "SUCCESS") {
-    const message = data.error || data.response || `agy usage returned ${data.status}`;
+    const message =
+      data.error || data.response || rawStderr.trim() || `agy usage returned ${data.status}`;
     if (isApiKeySignIn(message)) {
       return unavailable({
         kind: "no_quota",
@@ -206,6 +214,7 @@ export interface AntigravityUsageSourceDeps {
 export class AntigravityUsageSource {
   private readonly launchEnvs = new Map<string, NodeJS.ProcessEnv>();
   private readonly inFlight = new Map<string, Promise<UsageReport>>();
+  private readonly unsupportedSubcommandCache = new Set<string>();
   private readonly rateLimiter = new RateLimiter();
   private readonly deps: AntigravityUsageSourceDeps;
 
@@ -221,6 +230,31 @@ export class AntigravityUsageSource {
     }
 
     const baseEnv = scope.kind === "session" ? scope.env : (this.deps.cliEnv?.env ?? process.env);
+
+    if (scope.kind === "global") {
+      const configured = readConfiguredAntigravityLaunch({ ...this.deps.cliEnv, env: baseEnv });
+      if (configured?.disabled) return [];
+      if (configured) {
+        const mergedEnv: NodeJS.ProcessEnv = { ...baseEnv, ...configured.env };
+        const antigravityHome = resolveAntigravityHome(mergedEnv, this.deps.cliEnv?.home);
+        if (!hasAntigravityHome(antigravityHome, this.deps.cliEnv?.pathExists)) {
+          return [];
+        }
+        const resolvedBinary = configured.command
+          ? findExecutableOnPath(configured.command, { ...this.deps.cliEnv, env: mergedEnv })
+          : findAgyBinary({ ...this.deps.cliEnv, env: mergedEnv });
+        if (!resolvedBinary) return [];
+        const prefixArgs = configured.prefixArgs ?? [];
+        return [
+          this.accountFromLaunch({
+            command: resolvedBinary,
+            args: [...prefixArgs, "acp"],
+            env: toStringEnv(mergedEnv),
+          }),
+        ];
+      }
+    }
+
     const antigravityHome = resolveAntigravityHome(baseEnv, this.deps.cliEnv?.home);
     if (!hasAntigravityHome(antigravityHome, this.deps.cliEnv?.pathExists)) {
       return [];
@@ -274,7 +308,7 @@ export class AntigravityUsageSource {
   private accountFromLaunch(launch: ProviderLaunch): UsageAccount {
     const antigravityHome = resolveAntigravityHome(launch.env, this.deps.cliEnv?.home);
     const key = accountKeyForHome(antigravityHome);
-    const lKey = hashAccountKey(launchCacheKey(launch));
+    const lKey = hashAccountKey(launchCacheKey(launch, antigravityHome));
     this.launchEnvs.set(lKey, launch.env);
     const input: AntigravityUsageInput = {
       command: launch.command,
@@ -296,19 +330,25 @@ export class AntigravityUsageSource {
   ): Promise<UsageReport> {
     const now = this.deps.now ?? Date.now;
     const random = this.deps.random ?? Math.random;
-    const env =
+    const baseEnv =
       (parsed.launchKey ? this.launchEnvs.get(parsed.launchKey) : undefined) ??
       this.deps.cliEnv?.env ??
       process.env;
+    const env: NodeJS.ProcessEnv = {
+      ...baseEnv,
+      ANTIGRAVITY_HOME: parsed.antigravityHome,
+    };
 
     try {
-      const stdout = await runAgyUsageJson({
+      const { stdout, stderr } = await runAgyUsageJson({
         command: parsed.command,
         prefixArgs: parsed.prefixArgs,
         env,
         runner: this.deps.runner,
+        now,
+        unsupportedSubcommandCache: this.unsupportedSubcommandCache,
       });
-      const report = parseAgyUsageOutput(stdout);
+      const report = parseAgyUsageOutput(stdout, stderr);
       if (report.status === "available") {
         this.rateLimiter.recordSuccess(accountKey);
       }
@@ -333,7 +373,8 @@ export class AntigravityUsageSource {
       if (isSignedOutMessage(message)) {
         return {
           status: "error",
-          error: "Antigravity CLI is not signed in. Run `agy login` on the daemon host.",
+          error:
+            "Antigravity CLI is not signed in. Start `agy` (or run `agy login`) on the daemon host to sign in.",
         };
       }
       throw new Error(
@@ -341,4 +382,12 @@ export class AntigravityUsageSource {
       );
     }
   }
+}
+
+function toStringEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return out;
 }

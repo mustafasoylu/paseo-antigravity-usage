@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { AntigravityUsageSource, parseAgyUsageOutput } from "../server/usage.js";
-import type { ExecRunner } from "../server/cli.js";
+import { TOTAL_FETCH_TIMEOUT_MS, type ExecRunner } from "../server/cli.js";
 
 const SAMPLE_USAGE_JSON = JSON.stringify({
   conversation_id: "",
@@ -190,12 +190,134 @@ describe("AntigravityUsageSource", () => {
     });
   });
 
+  it("keeps distinct launch environments for two homes sharing one binary", async () => {
+    const seenEnvs: Array<NodeJS.ProcessEnv | undefined> = [];
+    const runner: ExecRunner = async (_cmd, _args, opts) => {
+      seenEnvs.push(opts.env);
+      return { stdout: SAMPLE_USAGE_JSON, stderr: "" };
+    };
+
+    const source = new AntigravityUsageSource({ runner });
+    const [first] = await source.discover({
+      kind: "session",
+      provider: "antigravity",
+      env: { HOME: "/tmp/home-a", CUSTOM_TAG: "A" },
+      launch: {
+        command: "/usr/local/bin/agy",
+        args: ["acp"],
+        env: { HOME: "/tmp/home-a", CUSTOM_TAG: "A" },
+      },
+    });
+    const [second] = await source.discover({
+      kind: "session",
+      provider: "antigravity",
+      env: { HOME: "/tmp/home-b", CUSTOM_TAG: "B" },
+      launch: {
+        command: "/usr/local/bin/agy",
+        args: ["acp"],
+        env: { HOME: "/tmp/home-b", CUSTOM_TAG: "B" },
+      },
+    });
+
+    expect(first?.key).not.toBe(second?.key);
+    await source.fetch(first!.input);
+    await source.fetch(second!.input);
+
+    expect(seenEnvs[0]?.CUSTOM_TAG).toBe("A");
+    expect(seenEnvs[0]?.ANTIGRAVITY_HOME).toBe("/tmp/home-a/.gemini/antigravity-cli");
+    expect(seenEnvs[1]?.CUSTOM_TAG).toBe("B");
+    expect(seenEnvs[1]?.ANTIGRAVITY_HOME).toBe("/tmp/home-b/.gemini/antigravity-cli");
+  });
+
+  it("applies saved antigravityHome when fetching a serialized input on a fresh instance", async () => {
+    let seenEnv: NodeJS.ProcessEnv | undefined;
+    const runner: ExecRunner = async (_cmd, _args, opts) => {
+      seenEnv = opts.env;
+      return { stdout: SAMPLE_USAGE_JSON, stderr: "" };
+    };
+
+    const beforeReload = new AntigravityUsageSource();
+    const [account] = await beforeReload.discover({
+      kind: "session",
+      provider: "antigravity",
+      env: { ANTIGRAVITY_HOME: "/tmp/custom-agy-home" },
+      launch: {
+        command: "/usr/local/bin/agy",
+        args: ["acp"],
+        env: { ANTIGRAVITY_HOME: "/tmp/custom-agy-home" },
+      },
+    });
+
+    const serialized = JSON.parse(JSON.stringify(account!.input));
+    const afterReload = new AntigravityUsageSource({
+      runner,
+      cliEnv: { env: { HOME: "/tmp/daemon-home" } },
+    });
+    const report = await afterReload.fetch(serialized);
+    expect(report.status).toBe("available");
+    expect(seenEnv?.ANTIGRAVITY_HOME).toBe("/tmp/custom-agy-home");
+  });
+
+  it("honors custom command and env in Paseo config.json on global discovery", async () => {
+    const source = new AntigravityUsageSource({
+      cliEnv: {
+        env: { HOME: "/tmp/user", PASEO_HOME: "/tmp/paseo" },
+        home: "/tmp/user",
+        platform: "darwin",
+        readFile: (p) => {
+          if (p === "/tmp/paseo/config.json") {
+            return JSON.stringify({
+              agents: {
+                providers: {
+                  antigravity: {
+                    command: ["/opt/custom/agy", "--gemini-dir", "/tmp/g", "acp"],
+                    env: { ANTIGRAVITY_HOME: "/tmp/custom-home" },
+                  },
+                },
+              },
+            });
+          }
+          throw new Error("ENOENT");
+        },
+        pathExists: (p) => p === "/tmp/custom-home",
+        isExecutable: (p) => p === "/opt/custom/agy",
+      },
+    });
+
+    const accounts = await source.discover({ kind: "global" });
+    expect(accounts).toHaveLength(1);
+    expect(accounts[0]?.input).toMatchObject({
+      command: "/opt/custom/agy",
+      prefixArgs: ["--gemini-dir", "/tmp/g"],
+      antigravityHome: "/tmp/custom-home",
+    });
+  });
+
+  it("returns no accounts on global discovery when Paseo config disables antigravity", async () => {
+    const source = new AntigravityUsageSource({
+      cliEnv: {
+        env: { HOME: "/tmp/user", PASEO_HOME: "/tmp/paseo", PATH: "/tmp/bin" },
+        home: "/tmp/user",
+        platform: "darwin",
+        readFile: () =>
+          JSON.stringify({ agents: { providers: { antigravity: { enabled: false } } } }),
+        pathExists: () => true,
+        isExecutable: () => true,
+      },
+    });
+
+    expect(await source.discover({ kind: "global" })).toEqual([]);
+  });
+
   it("falls back to binary discovery on global scope when scope.launch is absent", async () => {
     const source = new AntigravityUsageSource({
       cliEnv: {
         env: { HOME: "/tmp/user", PATH: "/tmp/bin" },
         home: "/tmp/user",
         platform: "darwin",
+        readFile: () => {
+          throw new Error("ENOENT");
+        },
         pathExists: (p) => p === "/tmp/user/.gemini/antigravity-cli",
         isExecutable: (p) => p === "/tmp/bin/agy",
       },
@@ -220,30 +342,92 @@ describe("AntigravityUsageSource", () => {
     expect(accounts).toEqual([]);
   });
 
-  it("falls back to -p /usage when agy usage --json is unsupported", async () => {
-    const calls: string[][] = [];
-    const runner: ExecRunner = async (_cmd, args) => {
-      calls.push(args);
+  it("shares one deadline across primary and fallback and caches unsupported subcommand", async () => {
+    let clock = 1_700_000_000_000;
+    const calls: Array<{ args: string[]; timeout: number }> = [];
+    const runner: ExecRunner = async (_cmd, args, opts) => {
+      calls.push({ args, timeout: opts.timeout });
       if (args.includes("usage")) {
-        throw Object.assign(new Error("unknown command \"usage\""), {
-          stderr: "Usage of agy:\n  unknown command \"usage\"",
+        clock += 7_000;
+        throw Object.assign(new Error('unknown command "usage"'), {
+          stderr: 'Usage of agy:\n  unknown command "usage"',
         });
       }
       return { stdout: SAMPLE_USAGE_JSON, stderr: "" };
     };
 
-    const source = new AntigravityUsageSource({ runner });
+    const source = new AntigravityUsageSource({ runner, now: () => clock });
+    const input = {
+      command: "/usr/local/bin/agy",
+      prefixArgs: [],
+      antigravityHome: "/tmp/home/.gemini/antigravity-cli",
+    };
+
+    const first = await source.fetch(input);
+    expect(first.status).toBe("available");
+    expect(calls[0]?.args).toEqual(["usage", "--json"]);
+    expect(calls[0]?.timeout).toBeLessThanOrEqual(8_000);
+    expect(calls[1]?.args).toEqual(["-p", "/usage", "--output-format", "json"]);
+    expect(calls[1]?.timeout).toBe(TOTAL_FETCH_TIMEOUT_MS - 7_000);
+
+    // Second fetch skips straight to -p /usage because the binary was cached as unsupported
+    const second = await source.fetch(input);
+    expect(second.status).toBe("available");
+    expect(calls).toHaveLength(3);
+    expect(calls[2]?.args).toEqual(["-p", "/usage", "--output-format", "json"]);
+    expect(calls[2]?.timeout).toBe(TOTAL_FETCH_TIMEOUT_MS);
+  });
+
+  it("classifies 429 on stderr with empty stdout and exit 0 without running fallback", async () => {
+    const now = 1_700_000_000_000;
+    const runner = vi.fn<ExecRunner>(async () => ({
+      stdout: "",
+      stderr: "HTTP 429 RESOURCE_EXHAUSTED: quota check rate limited",
+    }));
+
+    const source = new AntigravityUsageSource({
+      runner,
+      now: () => now,
+      random: () => 0,
+    });
     const report = await source.fetch({
       command: "/usr/local/bin/agy",
       prefixArgs: [],
       antigravityHome: "/tmp/home/.gemini/antigravity-cli",
     });
 
-    expect(report.status).toBe("available");
-    expect(calls).toEqual([
-      ["usage", "--json"],
-      ["-p", "/usage", "--output-format", "json"],
-    ]);
+    expect(runner).toHaveBeenCalledTimes(1);
+    expect(report.status).toBe("error");
+    if (report.status !== "error") return;
+    expect(report.retryAt).toBe(new Date(now + 5 * 60_000).toISOString());
+  });
+
+  it("classifies 429 on fallback stderr when fallback stdout is non-JSON", async () => {
+    const now = 1_700_000_000_000;
+    const runner = vi.fn<ExecRunner>(async (_cmd, args) => {
+      if (args.includes("usage")) {
+        throw Object.assign(new Error('unknown command "usage"'), {
+          stderr: 'unknown command "usage"',
+        });
+      }
+      return { stdout: "error", stderr: "429 Too Many Requests" };
+    });
+
+    const source = new AntigravityUsageSource({
+      runner,
+      now: () => now,
+      random: () => 0,
+    });
+    const report = await source.fetch({
+      command: "/usr/local/bin/agy",
+      prefixArgs: [],
+      antigravityHome: "/tmp/home/.gemini/antigravity-cli",
+    });
+
+    expect(runner).toHaveBeenCalledTimes(2);
+    expect(report.status).toBe("error");
+    if (report.status !== "error") return;
+    expect(report.retryAt).toBe(new Date(now + 5 * 60_000).toISOString());
   });
 
   it("deduplicates concurrent in-flight fetches for the same account", async () => {
@@ -299,12 +483,10 @@ describe("AntigravityUsageSource", () => {
     expect(first.retryAt).toBe(new Date(currentTime + 5 * 60_000).toISOString());
     expect(runner).toHaveBeenCalledTimes(1);
 
-    // During cooldown, runner is not called again
     const duringWait = await source.fetch(input);
     expect(duringWait.status).toBe("error");
     expect(runner).toHaveBeenCalledTimes(1);
 
-    // After cooldown expires, succeeds and decays strike
     currentTime += 5 * 60_000 + 1;
     shouldFail = false;
     const recovered = await source.fetch(input);
