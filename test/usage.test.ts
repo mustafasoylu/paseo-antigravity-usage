@@ -582,16 +582,103 @@ describe("AntigravityUsageSource", () => {
     });
   });
 
-  it("force-kills a SIGTERM-ignoring subprocess at timeout and does not block subsequent calls", async () => {
+  it("force-kills a SIGTERM-ignoring subprocess and its descendant at timeout", async () => {
     const runner = defaultExecRunner();
     const start = Date.now();
-    await expect(
-      runner(
-        process.execPath,
-        ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
-        { timeout: 100, maxBuffer: 64 * 1024 },
-      ),
-    ).rejects.toThrow(/timed out/i);
-    expect(Date.now() - start).toBeLessThan(1_500);
+    const wrapperScript = [
+      "const { spawn } = require('node:child_process');",
+      "const child = spawn(process.execPath, ['-e', \"process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\"], { stdio: ['ignore', 'inherit', 'inherit'] });",
+      "process.stdout.write(String(child.pid) + '\\n');",
+      "process.exit(0);",
+    ].join(" ");
+
+    let caught: unknown;
+    try {
+      await runner(process.execPath, ["-e", wrapperScript], {
+        timeout: 250,
+        maxBuffer: 64 * 1024,
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toMatch(/timed out/i);
+    expect(Date.now() - start).toBeLessThan(2_000);
+
+    const stdout = String((caught as { stdout?: unknown }).stdout ?? "").trim();
+    const descendantPid = Number.parseInt(stdout, 10);
+    expect(Number.isInteger(descendantPid) && descendantPid > 0).toBe(true);
+
+    let alive = true;
+    try {
+      const deadline = Date.now() + 500;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(descendantPid, 0);
+          await new Promise((r) => setTimeout(r, 20));
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+            alive = false;
+            break;
+          }
+          throw err;
+        }
+      }
+      expect(alive).toBe(false);
+    } finally {
+      if (alive) {
+        try {
+          process.kill(descendantPid, "SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
+    }
+  });
+
+  it("rejects immediately without spawning or unhandled error when signal is pre-aborted", async () => {
+    const runner = defaultExecRunner();
+    const controller = new AbortController();
+    controller.abort();
+
+    let caught: unknown;
+    try {
+      await runner("/nonexistent/agy-binary-for-abort-test", ["usage", "--json"], {
+        timeout: 1_000,
+        maxBuffer: 64 * 1024,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as { code?: unknown }).code).toBe("ABORT_ERR");
+  });
+
+  it("does not fall back or poison unsupportedSubcommandCache when primary times out with unrecognized output", async () => {
+    const runner = vi.fn<ExecRunner>(async () => {
+      throw Object.assign(new Error("Antigravity usage command timed out after 8000ms."), {
+        code: "ETIMEDOUT",
+        killed: true,
+        stderr: "unrecognized partial output",
+      });
+    });
+
+    const source = new AntigravityUsageSource({ runner });
+    const input = {
+      command: "/usr/local/bin/agy",
+      prefixArgs: [],
+      antigravityHome: "/tmp/home/.gemini/antigravity-cli",
+    };
+
+    await expect(source.fetch(input)).rejects.toThrow(/timed out/i);
+    expect(runner).toHaveBeenCalledTimes(1);
+    expect(runner.mock.calls[0]?.[1]).toEqual(["usage", "--json"]);
+
+    await expect(source.fetch(input)).rejects.toThrow(/timed out/i);
+    expect(runner).toHaveBeenCalledTimes(2);
+    expect(runner.mock.calls[1]?.[1]).toEqual(["usage", "--json"]);
   });
 });

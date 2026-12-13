@@ -215,6 +215,21 @@ export function errorText(err: unknown): string {
 }
 
 export function shouldFallbackToPrintUsage(err: unknown): boolean {
+  if (err && typeof err === "object") {
+    const record = err as Record<string, unknown>;
+    if (record.killed === true) return false;
+    if (typeof record.signal === "string" && record.signal.length > 0) return false;
+    const code = record.code;
+    if (
+      code === "ETIMEDOUT" ||
+      code === "ABORT_ERR" ||
+      code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ||
+      code === "ENOENT" ||
+      code === "EACCES"
+    ) {
+      return false;
+    }
+  }
   const text = errorText(err);
   if (isRateLimitMessage(text)) return false;
   return /unknown (?:sub)?command|usage of agy:|flag provided but not defined|unrecognized/i.test(
@@ -222,12 +237,47 @@ export function shouldFallbackToPrintUsage(err: unknown): boolean {
   );
 }
 
+function killChildTree(
+  child: ReturnType<typeof spawnProcess>,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (platform !== "win32") {
+    if (typeof child.pid === "number" && child.pid > 0) {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+        return;
+      } catch {
+        // Fall through to direct child kill if group signal fails.
+      }
+    }
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already exited.
+    }
+    return;
+  }
+  void terminateProcess(child, "SIGKILL").catch(() => {});
+}
+
 export function defaultExecRunner(): ExecRunner {
   return (command, args, options) =>
     new Promise<CommandOutput>((resolve, reject) => {
+      if (options.signal?.aborted) {
+        reject(
+          Object.assign(new Error("Antigravity usage command aborted."), {
+            code: "ABORT_ERR",
+            stdout: "",
+            stderr: "",
+          }),
+        );
+        return;
+      }
+
       const child = spawnProcess(command, args, {
         env: options.env,
         stdio: "pipe",
+        detached: process.platform !== "win32",
       });
       child.stdin?.end();
 
@@ -250,11 +300,20 @@ export function defaultExecRunner(): ExecRunner {
         settled = true;
         cleanup();
         Object.assign(err, { stdout: stdoutText(), stderr: stderrText() });
-        void terminateProcess(child, "SIGKILL").catch(() => {});
+        killChildTree(child);
         child.stdout?.destroy();
         child.stderr?.destroy();
+        child.unref?.();
         reject(err);
       };
+
+      child.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const wrapped = Object.assign(err, { stdout: stdoutText(), stderr: stderrText() });
+        reject(wrapped);
+      });
 
       const onAbort = () => {
         failAndKill(
@@ -271,10 +330,6 @@ export function defaultExecRunner(): ExecRunner {
         );
       }, Math.max(1, options.timeout));
 
-      if (options.signal?.aborted) {
-        onAbort();
-        return;
-      }
       options.signal?.addEventListener("abort", onAbort, { once: true });
 
       child.stdout?.on("data", (chunk: Buffer | string) => {
@@ -303,14 +358,6 @@ export function defaultExecRunner(): ExecRunner {
           return;
         }
         stderrChunks.push(buf);
-      });
-
-      child.once("error", (err) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        const wrapped = Object.assign(err, { stdout: stdoutText(), stderr: stderrText() });
-        reject(wrapped);
       });
 
       child.once("close", (code, signal) => {
@@ -344,8 +391,10 @@ async function runWithHardTimeout(
   const controller = new AbortController();
   const timeoutMs = Math.max(1, options.timeout);
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
   const timeoutPromise = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
+      timedOut = true;
       controller.abort();
       reject(
         Object.assign(new Error(`Antigravity usage command timed out after ${timeoutMs}ms.`), {
@@ -361,6 +410,25 @@ async function runWithHardTimeout(
       runner(command, args, { ...options, timeout: timeoutMs, signal: controller.signal }),
       timeoutPromise,
     ]);
+  } catch (err) {
+    if (
+      timedOut &&
+      err &&
+      typeof err === "object" &&
+      (err as Record<string, unknown>).code === "ABORT_ERR"
+    ) {
+      const record = err as Record<string, unknown>;
+      throw Object.assign(
+        new Error(`Antigravity usage command timed out after ${timeoutMs}ms.`),
+        {
+          code: "ETIMEDOUT",
+          killed: true,
+          stdout: typeof record.stdout === "string" ? record.stdout : "",
+          stderr: typeof record.stderr === "string" ? record.stderr : "",
+        },
+      );
+    }
+    throw err;
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }

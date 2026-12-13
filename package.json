@@ -3,6 +3,14 @@
   "version": "0.1.0",
   "description": "Automatic, cached Antigravity CLI plan quota reporting for Paseo",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mustafasoylu/paseo-antigravity-usage.git"
+  },
+  "homepage": "https://github.com/mustafasoylu/paseo-antigravity-usage#readme",
+  "bugs": {
+    "url": "https://github.com/mustafasoylu/paseo-antigravity-usage/issues"
+  },
   "type": "module",
   "files": [
     "paseo-plugin.json",
