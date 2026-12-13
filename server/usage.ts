@@ -137,7 +137,12 @@ export function parseAgyUsageOutput(rawStdout: string, rawStderr: string = ""): 
     );
   }
 
-  const data = usageResponseSchema.parse(json);
+  const parsed = usageResponseSchema.safeParse(json);
+  if (!parsed.success) {
+    const diagnostics = [rawStderr.trim(), parsed.error.message].filter(Boolean).join("\n");
+    throw new Error(`Antigravity CLI returned unexpected usage payload:\n${diagnostics}`);
+  }
+  const data = parsed.data;
   if (data.status !== "SUCCESS") {
     const message =
       data.error || data.response || rawStderr.trim() || `agy usage returned ${data.status}`;
@@ -231,28 +236,26 @@ export class AntigravityUsageSource {
 
     const baseEnv = scope.kind === "session" ? scope.env : (this.deps.cliEnv?.env ?? process.env);
 
-    if (scope.kind === "global") {
-      const configured = readConfiguredAntigravityLaunch({ ...this.deps.cliEnv, env: baseEnv });
-      if (configured?.disabled) return [];
-      if (configured) {
-        const mergedEnv: NodeJS.ProcessEnv = { ...baseEnv, ...configured.env };
-        const antigravityHome = resolveAntigravityHome(mergedEnv, this.deps.cliEnv?.home);
-        if (!hasAntigravityHome(antigravityHome, this.deps.cliEnv?.pathExists)) {
-          return [];
-        }
-        const resolvedBinary = configured.command
-          ? findExecutableOnPath(configured.command, { ...this.deps.cliEnv, env: mergedEnv })
-          : findAgyBinary({ ...this.deps.cliEnv, env: mergedEnv });
-        if (!resolvedBinary) return [];
-        const prefixArgs = configured.prefixArgs ?? [];
-        return [
-          this.accountFromLaunch({
-            command: resolvedBinary,
-            args: [...prefixArgs, "acp"],
-            env: toStringEnv(mergedEnv),
-          }),
-        ];
+    const configured = readConfiguredAntigravityLaunch({ ...this.deps.cliEnv, env: baseEnv });
+    if (configured?.disabled) return [];
+    if (configured) {
+      const mergedEnv: NodeJS.ProcessEnv = { ...baseEnv, ...configured.env };
+      const antigravityHome = resolveAntigravityHome(mergedEnv, this.deps.cliEnv?.home);
+      if (!hasAntigravityHome(antigravityHome, this.deps.cliEnv?.pathExists)) {
+        return [];
       }
+      const resolvedBinary = configured.command
+        ? findExecutableOnPath(configured.command, { ...this.deps.cliEnv, env: mergedEnv })
+        : findAgyBinary({ ...this.deps.cliEnv, env: mergedEnv });
+      if (!resolvedBinary) return [];
+      const prefixArgs = configured.prefixArgs ?? [];
+      return [
+        this.accountFromLaunch({
+          command: resolvedBinary,
+          args: [...prefixArgs, "acp"],
+          env: toStringEnv(mergedEnv),
+        }),
+      ];
     }
 
     const antigravityHome = resolveAntigravityHome(baseEnv, this.deps.cliEnv?.home);

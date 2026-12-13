@@ -1,7 +1,7 @@
 import { accessSync, constants, existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { execCommand } from "@getpaseo/plugin/server";
+import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
 import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
 import { isRateLimitMessage } from "./rate-limit.js";
 
@@ -18,7 +18,7 @@ export interface CommandOutput {
 export type ExecRunner = (
   command: string,
   args: string[],
-  options: { env?: NodeJS.ProcessEnv; timeout: number; maxBuffer: number },
+  options: { env?: NodeJS.ProcessEnv; timeout: number; maxBuffer: number; signal?: AbortSignal },
 ) => Promise<CommandOutput>;
 
 export interface CliEnvironment {
@@ -223,7 +223,147 @@ export function shouldFallbackToPrintUsage(err: unknown): boolean {
 }
 
 export function defaultExecRunner(): ExecRunner {
-  return (command, args, options) => execCommand(command, args, options);
+  return (command, args, options) =>
+    new Promise<CommandOutput>((resolve, reject) => {
+      const child = spawnProcess(command, args, {
+        env: options.env,
+        stdio: "pipe",
+      });
+      child.stdin?.end();
+
+      let settled = false;
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+
+      const stdoutText = () => Buffer.concat(stdoutChunks).toString("utf8");
+      const stderrText = () => Buffer.concat(stderrChunks).toString("utf8");
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        options.signal?.removeEventListener("abort", onAbort);
+      };
+
+      const failAndKill = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        Object.assign(err, { stdout: stdoutText(), stderr: stderrText() });
+        void terminateProcess(child, "SIGKILL").catch(() => {});
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        reject(err);
+      };
+
+      const onAbort = () => {
+        failAndKill(
+          Object.assign(new Error("Antigravity usage command aborted."), { code: "ABORT_ERR" }),
+        );
+      };
+
+      const timer = setTimeout(() => {
+        failAndKill(
+          Object.assign(new Error(`Antigravity usage command timed out after ${options.timeout}ms.`), {
+            code: "ETIMEDOUT",
+            killed: true,
+          }),
+        );
+      }, Math.max(1, options.timeout));
+
+      if (options.signal?.aborted) {
+        onAbort();
+        return;
+      }
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+
+      child.stdout?.on("data", (chunk: Buffer | string) => {
+        const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+        stdoutBytes += buf.length;
+        if (stdoutBytes > options.maxBuffer) {
+          failAndKill(
+            Object.assign(new Error("Antigravity usage stdout exceeded maxBuffer."), {
+              code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+            }),
+          );
+          return;
+        }
+        stdoutChunks.push(buf);
+      });
+
+      child.stderr?.on("data", (chunk: Buffer | string) => {
+        const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+        stderrBytes += buf.length;
+        if (stderrBytes > options.maxBuffer) {
+          failAndKill(
+            Object.assign(new Error("Antigravity usage stderr exceeded maxBuffer."), {
+              code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+            }),
+          );
+          return;
+        }
+        stderrChunks.push(buf);
+      });
+
+      child.once("error", (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const wrapped = Object.assign(err, { stdout: stdoutText(), stderr: stderrText() });
+        reject(wrapped);
+      });
+
+      child.once("close", (code, signal) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const stdout = stdoutText();
+        const stderr = stderrText();
+        if (code === 0 && signal === null) {
+          resolve({ stdout, stderr });
+          return;
+        }
+        const err = Object.assign(
+          new Error(
+            stderr.trim() ||
+              `Antigravity usage command exited with ${signal ? `signal ${signal}` : `code ${code}`}.`,
+          ),
+          { code, signal, stdout, stderr },
+        );
+        reject(err);
+      });
+    });
+}
+
+async function runWithHardTimeout(
+  runner: ExecRunner,
+  command: string,
+  args: string[],
+  options: { env?: NodeJS.ProcessEnv; timeout: number; maxBuffer: number },
+): Promise<CommandOutput> {
+  const controller = new AbortController();
+  const timeoutMs = Math.max(1, options.timeout);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(
+        Object.assign(new Error(`Antigravity usage command timed out after ${timeoutMs}ms.`), {
+          code: "ETIMEDOUT",
+          killed: true,
+        }),
+      );
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([
+      runner(command, args, { ...options, timeout: timeoutMs, signal: controller.signal }),
+      timeoutPromise,
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 export interface RunUsageOptions {
@@ -249,19 +389,27 @@ export async function runAgyUsageJson(options: RunUsageOptions): Promise<Command
 
   if (!options.unsupportedSubcommandCache?.has(cacheKey)) {
     const primaryTimeout = Math.min(PRIMARY_SUBCOMMAND_TIMEOUT_MS, Math.max(1_000, deadline - now()));
+    let primaryResult: CommandOutput | null = null;
     try {
-      const result = await runner(options.command, [...baseArgs, "usage", "--json"], {
-        env: options.env,
-        timeout: primaryTimeout,
-        maxBuffer: MAX_BUFFER_BYTES,
-      });
-      if (!result.stdout.trim()) {
-        throw emptyOutputError(result.stderr);
-      }
-      return result;
+      primaryResult = await runWithHardTimeout(
+        runner,
+        options.command,
+        [...baseArgs, "usage", "--json"],
+        {
+          env: options.env,
+          timeout: primaryTimeout,
+          maxBuffer: MAX_BUFFER_BYTES,
+        },
+      );
     } catch (err) {
       if (!shouldFallbackToPrintUsage(err)) throw err;
       options.unsupportedSubcommandCache?.add(cacheKey);
+    }
+    if (primaryResult !== null) {
+      if (!primaryResult.stdout.trim()) {
+        throw emptyOutputError(primaryResult.stderr);
+      }
+      return primaryResult;
     }
   }
 
@@ -270,7 +418,8 @@ export async function runAgyUsageJson(options: RunUsageOptions): Promise<Command
     throw new Error("Antigravity usage command timed out before fallback could run.");
   }
 
-  const fallback = await runner(
+  const fallback = await runWithHardTimeout(
+    runner,
     options.command,
     [...baseArgs, "-p", "/usage", "--output-format", "json"],
     {

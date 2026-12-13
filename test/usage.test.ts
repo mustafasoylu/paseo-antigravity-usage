@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { AntigravityUsageSource, parseAgyUsageOutput } from "../server/usage.js";
-import { TOTAL_FETCH_TIMEOUT_MS, type ExecRunner } from "../server/cli.js";
+import { defaultExecRunner, TOTAL_FETCH_TIMEOUT_MS, type ExecRunner } from "../server/cli.js";
 
 const SAMPLE_USAGE_JSON = JSON.stringify({
   conversation_id: "",
@@ -492,5 +492,106 @@ describe("AntigravityUsageSource", () => {
     const recovered = await source.fetch(input);
     expect(recovered.status).toBe("available");
     expect(runner).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not fall back or cache unsupported when exit-0 empty stdout has unrecognized-session stderr", async () => {
+    const runner = vi.fn<ExecRunner>(async () => ({
+      stdout: "",
+      stderr: "Unrecognized login session. Please sign in.",
+    }));
+
+    const source = new AntigravityUsageSource({ runner });
+    const input = {
+      command: "/usr/local/bin/agy",
+      prefixArgs: [],
+      antigravityHome: "/tmp/home/.gemini/antigravity-cli",
+    };
+
+    const first = await source.fetch(input);
+    expect(first.status).toBe("error");
+    if (first.status === "error") {
+      expect(first.error).toContain("not signed in");
+    }
+    expect(runner).toHaveBeenCalledTimes(1);
+    expect(runner.mock.calls[0]?.[1]).toEqual(["usage", "--json"]);
+
+    // Subsequent fetch still tries usage --json first (not poisoned as unsupported)
+    await source.fetch(input);
+    expect(runner).toHaveBeenCalledTimes(2);
+    expect(runner.mock.calls[1]?.[1]).toEqual(["usage", "--json"]);
+  });
+
+  it("preserves stderr 429 when stdout is valid JSON failing schema validation", async () => {
+    const now = 1_700_000_000_000;
+    const runner = vi.fn<ExecRunner>(async () => ({
+      stdout: "{}",
+      stderr: "429 Too Many Requests",
+    }));
+
+    const source = new AntigravityUsageSource({
+      runner,
+      now: () => now,
+      random: () => 0,
+    });
+    const report = await source.fetch({
+      command: "/usr/local/bin/agy",
+      prefixArgs: [],
+      antigravityHome: "/tmp/home/.gemini/antigravity-cli",
+    });
+
+    expect(report.status).toBe("error");
+    if (report.status !== "error") return;
+    expect(report.retryAt).toBe(new Date(now + 5 * 60_000).toISOString());
+  });
+
+  it("discovers custom binary from Paseo config.json on session scope without scope.launch", async () => {
+    const source = new AntigravityUsageSource({
+      cliEnv: {
+        env: { HOME: "/tmp/user", PASEO_HOME: "/tmp/paseo" },
+        home: "/tmp/user",
+        platform: "darwin",
+        readFile: (p) => {
+          if (p === "/tmp/paseo/config.json") {
+            return JSON.stringify({
+              agents: {
+                providers: {
+                  antigravity: {
+                    command: ["/opt/custom/agy", "acp"],
+                  },
+                },
+              },
+            });
+          }
+          throw new Error("ENOENT");
+        },
+        pathExists: (p) => p === "/tmp/user/.gemini/antigravity-cli",
+        isExecutable: (p) => p === "/opt/custom/agy",
+      },
+    });
+
+    const accounts = await source.discover({
+      kind: "session",
+      provider: "antigravity",
+      env: { HOME: "/tmp/user", PASEO_HOME: "/tmp/paseo" },
+    });
+    expect(accounts).toHaveLength(1);
+    expect(accounts[0]?.input).toMatchObject({
+      command: "/opt/custom/agy",
+      prefixArgs: [],
+      antigravityHome: "/tmp/user/.gemini/antigravity-cli",
+    });
+  });
+
+  it("force-kills a SIGTERM-ignoring subprocess at timeout and does not block subsequent calls", async () => {
+    const runner = defaultExecRunner();
+    const start = Date.now();
+    await expect(
+      runner(
+        process.execPath,
+        ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+        { timeout: 100, maxBuffer: 64 * 1024 },
+      ),
+    ).rejects.toThrow(/timed out/i);
+    expect(Date.now() - start).toBeLessThan(1_500);
   });
 });
